@@ -1,0 +1,90 @@
+Build a polished Racket coding-agent spike. Single file `agent.rkt`, runnable with `racket agent.rkt`. Use `#lang racket`. Pi-tier append-mode TUI — restrained warm-dark palette, careful Unicode, considered whitespace, subtle motion.
+
+## Setup
+- Ollama running with model `llama3.2` (or `deepseek-r1` for visible thinking blocks). Endpoint http://localhost:11434/v1/chat/completions, OpenAI-compatible, SSE streaming.
+- No external packages beyond the standard Racket distribution. Use net/http-easy, racket/json, racket/system, racket/format.
+
+## ANSI helpers (top of file)
+(define (rgb-fg r g b) (format "\e[38;2;~a;~a;~am" r g b))
+(define (rgb-bg r g b) (format "\e[48;2;~a;~a;~am" r g b))
+(define reset "\e[0m") (define bold "\e[1m") (define dim "\e[2m") (define italic "\e[3m")
+(define begin-sync "\e[?2026h") (define end-sync "\e[?2026l")
+(define hide-cursor "\e[?25l") (define show-cursor "\e[?25h")
+(define clear-line "\e[2K\r") (define clear-to-end "\e[J")
+(define (move-up n) (format "\e[~aA" n))
+
+## Palette (warm dark, 24-bit truecolor)
+bg=(16,14,10), panel=(24,21,15), text=(235,228,210), dim=(138,130,112),
+muted=(110,103,87), accent=(212,165,116), accent-dim=(138,109,74),
+code-bg=(20,17,12), error=(196,84,74).
+
+Color helpers:
+- (lerp-color from-rgb to-rgb t) — linear blend
+- (pulse-alpha freq-hz) — 0..1 sine on current-inexact-milliseconds
+- (breathing-fg from-rgb to-rgb freq) — returns rgb-fg of currently-lerped color
+
+## Glyphs
+User prompt ❯, agent ⟡, thinking ⌖, tool bar │, error ⚠, cursor ▎, breathing dot ●, code-block bar ░, braille ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏.
+
+## Startup banner
+One line, 60 cols, in accent:
+  "  ╭─ agent · llama3.2 ─────────────────────────────────"
+On exit: "  ╰─────────────────────────────────"
+
+## Text type taxonomy (10 categories)
+Single render-block dispatcher on category:
+1. User input (live): "  ❯ " bold accent, input bright, ▎ cursor accent.
+2. User committed: "  ❯ <message>" with ❯ in accent-dim, message main text.
+3. Agent thinking: "  ⌖ thinking" (accent-dim italic), then "    <body>" in muted italic indented 4.
+4. Agent response: "  ⟡ <content>" with ⟡ accent-dim, content main text.
+5. Code block: "  · <lang>" dim label, then lines with ░ left border in accent-dim and code-bg extending to col 70 (pad with spaces + \e[K).
+6. Tool call header: "  │ bash" (accent-dim).
+7. Tool command: "  │ $ <command>" (main text on panel-bg).
+8. Tool execution: "  │ <spinner> running (N.Ns)" (spinner accent, "running" dim, elapsed main).
+9. Tool output: "  │ <line>" (dim on panel-bg, wrap col 70).
+10. Error: "  ⚠ <message>" (error color, bold).
+Turn separator: blank, "  ─────" dim, blank — only between turns.
+
+## Streaming parser for <think>...</think>
+State machine with state ∈ {'normal, 'thinking} and a tag-prefix buffer (up to length of "</think>"). Per-turn accumulates two parallel strings: thinking-content and response-content. On each token: scan for tag boundaries, switch state on match, drop tag from output, append safe chars to the active section.
+
+## Live region & animations
+Per-turn animation thread (under the turn's custodian) tick ~33ms. Each tick rebuilds the live region and writes atomically wrapped in begin-sync ... end-sync.
+
+Animations:
+1. Idle wait (no tokens yet): "  ● thinking..." — ● color lerped between accent-dim and accent at 1Hz, dots cycle "" → "." → ".." → "..." → "" every 600ms.
+2. Active thinking (state='thinking, streaming): append ▎ to last visible thinking line, alpha pulses 2Hz.
+3. Response streaming (state='normal, streaming): leading ⟡ pulses accent-dim ↔ accent at 1Hz.
+4. Tool execution: braille cycle 80ms + traveling shimmer where one character of "running" briefly brightens to main text, cycling left→right at 120ms.
+
+Live region redraw:
+- Track lines drawn last frame in a box.
+- Each frame: emit (move-up n) + clear-to-end, render current sections in order (committed user → thinking → response → tools in progress → waiting indicator), wrap in begin-sync/end-sync, flush.
+- Hide cursor at stream start; restore via dynamic-wind so it's restored on abort too.
+
+## HTTP + SSE
+post #:data (jsexpr->bytes ...) to endpoint, response-output gives an input-port. Read lines, strip "data: " prefix, json-decode, extract delta.content into a thread-safe accumulator the animation thread reads.
+
+## Bash tool
+OpenAI-compatible tool calling. Single tool `bash` with `command` arg. subprocess from racket/system with combined stdout/stderr (use `2>&1`). While running, the tool-call render shows the spinner with elapsed time.
+
+## Cancellation
+Each user turn: (define cust (make-custodian)) and (parameterize ([current-custodian cust]) ...) wrapping all turn work. SIGINT handler calls (custodian-shutdown-all cust) — kills HTTP, animation thread, subprocess together. Program does NOT exit; control returns to prompt.
+
+## Cleanup
+dynamic-wind around streaming: pre = hide-cursor, post = show-cursor + reset. On exit (Ctrl+D / "exit"): emit closing banner, normal exit.
+
+## Structure
+Section banners with comments:
+  // ===== ANSI HELPERS =====
+  // ===== PALETTE & GLYPHS =====
+  // ===== BANNER =====
+  // ===== STREAMING PARSER =====
+  // ===== TEXT TYPE RENDERERS =====
+  // ===== ANIMATIONS & LIVE REGION =====
+  // ===== HTTP + SSE =====
+  // ===== BASH TOOL =====
+  // ===== AGENT LOOP =====
+  // ===== MAIN =====
+
+Length ~600-800 lines, idiomatic Racket. No tests, minimal error handling beyond cancellation.
